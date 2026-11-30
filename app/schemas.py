@@ -51,6 +51,7 @@ class SentenceRequest(BaseModel):
 class AnalyzeRequest(BaseModel):
     url: str | None = None
     text: str | None = None
+    engines: list[str] | None = None
 
     model_config = {
         "json_schema_extra": {
