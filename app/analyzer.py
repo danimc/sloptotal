@@ -86,6 +86,7 @@ _scoring_left: dict[str, set[str]] = {}
 # under, so a full request never reuses one.
 _fast_reports: set[str] = set()
 FAST_TAG = f"{CALIBRATION_VERSION}+fast"
+SUBSET_TAG = f"{CALIBRATION_VERSION}+subset"
 
 # Lock for pending dict modifications
 _pending_lock = asyncio.Lock()
@@ -197,6 +198,30 @@ def _has_every_engine(report) -> bool:
     """A report cached before an engine was registered lacks it: re-run, do not hide it."""
     names = {r.engine_name for r in report.engine_results}
     return all(engine.name in names for _, engine in _engines)
+
+
+def select_engines(names: list[str] | None) -> list[tuple[str, object]]:
+    """The (key, engine) pairs a request asked for, in registry order.
+
+    A name is the `engine_name` the response reports (`Fakespot`) or the
+    registry key (`classifier_fakespot`). None means every engine. Unknown
+    names raise ValueError listing the valid ones, and an empty list is
+    refused rather than read as "all": a caller that filtered down to nothing
+    would otherwise pay for the 23 engines without noticing.
+    """
+    if names is None:
+        return list(_engines)
+    if not names:
+        raise ValueError("engines must name at least one engine.")
+    by_name = {}
+    for key, engine in _engines:
+        by_name[key] = by_name[engine.name] = key
+    unknown = [n for n in names if n not in by_name]
+    if unknown:
+        valid = ", ".join(engine.name for _, engine in _engines)
+        raise ValueError(f"Unknown engines: {', '.join(unknown)}. Valid: {valid}.")
+    wanted = {by_name[n] for n in names}
+    return [(key, engine) for key, engine in _engines if key in wanted]
 
 
 def engine_order(text: str) -> list[tuple[str, object]]:
@@ -615,31 +640,62 @@ async def stream_results(
 
 # Keep the old synchronous-style API for /api/analyze (still async underneath)
 async def analyze_text(
-    text: str, source_type: str = "text", source: str = ""
+    text: str,
+    source_type: str = "text",
+    source: str = "",
+    engines: list[str] | None = None,
 ) -> AnalysisReport:
-    """Run all engines on the text and produce an aggregated report."""
+    """Run the engines on the text and produce an aggregated report."""
+    selected = select_engines(engines)
     async with _full_semaphore:
-        return await _analyze_text_inner(text, source_type, source)
+        return await _analyze_text_inner(
+            text, source_type, source, selected=selected, subset=engines is not None
+        )
 
 
 async def _analyze_text_inner(
-    text: str, source_type: str, source: str, lane: str = "full"
+    text: str,
+    source_type: str,
+    source: str,
+    lane: str = "full",
+    selected: list[tuple[str, object]] | None = None,
+    subset: bool = False,
 ) -> AnalysisReport:
+    """Analyse with `selected` engines (all when None).
+
+    A subset request can be answered from a cached full report, filtered down
+    to the engines asked for. The reverse never happens: a subset run is
+    stored under SUBSET_TAG, so neither the full-report lookup (which also
+    requires every engine) nor a later full request can find it, and it never
+    shadows a full report of the same text. Its overall score is the
+    calibrated one over the engines that ran, the rest counting as undecided,
+    so read engine_results and not overall_score from a subset report.
+    """
     input_chars = len(text)
     text = fit_to_limit(text)
     text_hash = compute_text_hash(text)
+    run = _engines if selected is None else selected
 
     # Check cache first
     if CACHE_ENABLED:
         cached_report = await get_report_by_hash(text_hash, CALIBRATION_VERSION)
         if cached_report and is_cacheable_report(cached_report) and _has_every_engine(cached_report):
             log.debug(f"Cache hit for API request (hash {text_hash[:16]}...)")
+            if subset:
+                names = {engine.name for _, engine in run}
+                return cached_report.model_copy(
+                    update={
+                        "engine_results": [
+                            r for r in cached_report.engine_results if r.engine_name in names
+                        ]
+                    }
+                )
             return cached_report
 
     loop = asyncio.get_event_loop()
 
     futures = []
-    for key, engine in _engines:
+    for key, engine in run:
         futures.append(
             (key, loop.run_in_executor(_executors[lane], _run_engine, engine, text))
         )
@@ -676,7 +732,7 @@ async def _analyze_text_inner(
         source=source if source else text[:100],
         text_excerpt=text,
         word_count=word_count,
-        engines_total=len(_engines),
+        engines_total=len(run),
         input_chars=input_chars,
     )
 
@@ -701,7 +757,7 @@ async def _analyze_text_inner(
         overall_score,
         score_to_verdict_str(overall_score),
         engines_flagged,
-        CALIBRATION_VERSION,
+        SUBSET_TAG if subset else CALIBRATION_VERSION,
     )
     await mark_report_complete(report_id)
 

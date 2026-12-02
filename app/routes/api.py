@@ -20,6 +20,7 @@ from app.analyzer import (
     quick_analyze_batch,
     quick_analyze_text,
     scan_snippets_batch,
+    select_engines,
 )
 from app.config import MIN_TEXT_LENGTH
 from app.database import (
@@ -463,13 +464,20 @@ async def api_analyze(request: Request, req: AnalyzeRequest):
                 {"error": "Provide 'url' or 'text' field."}, status_code=400
             )
 
+        selected = select_engines(req.engines)
+        subset = req.engines is not None
+
         if not queue_manager:
-            report = await analyze_text(content, source_type=source_type, source=source)
+            report = await analyze_text(
+                content, source_type=source_type, source=source, engines=req.engines
+            )
             return report.model_dump()
 
         from app.cache import compute_text_hash
 
         text_hash = compute_text_hash(content)
+        if subset:
+            text_hash += ":" + ",".join(key for key, _ in selected)
 
         async def _execute(payload):
             report = await _analyze_text_inner(
@@ -477,6 +485,8 @@ async def api_analyze(request: Request, req: AnalyzeRequest):
                 payload["source_type"],
                 payload["source"],
                 payload["lane"],
+                selected=selected,
+                subset=subset,
             )
             return report.model_dump()
 
